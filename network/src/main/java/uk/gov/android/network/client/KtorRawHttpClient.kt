@@ -1,4 +1,4 @@
-package uk.gov.android.network.client.v3
+package uk.gov.android.network.client
 
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
@@ -18,43 +18,36 @@ import io.ktor.http.Url
 import io.ktor.http.parseHeaderValue
 import io.ktor.util.AttributeKey
 import io.ktor.util.toMap
-import java.io.File
 import kotlinx.io.IOException
 import kotlinx.io.files.Path
-import uk.gov.android.network.client.createKtorAndroidEngine
+import uk.gov.android.network.client.v2.RawCacheConfig
+import uk.gov.android.network.client.v2.RawHttpClient
+import uk.gov.android.network.client.v2.RawHttpResponse
+import uk.gov.android.network.client.v2.RawResponseSource
 import uk.gov.android.network.log.KtorLogger
 
 /**
- * PROPOSAL (not yet wired into [uk.gov.android.network.client.KtorHttpClient]).
+ * Cache-aware GET for binary resources that must be usable offline, such as X.509 CRLs.
  *
- * A small Ktor-level client for resources that are binary, need their response headers and must
- * be usable offline, such as X.509 CRLs. It sketches the library changes needed for that:
+ * Built on a dedicated Ktor client, separate from the JSON API client, so responses are never
+ * mixed with it. It adds to what Ktor's `HttpCache` does:
+ * - [RawHttpResponse.body] is a [ByteArray], so DER survives, and headers are exposed.
+ * - The cache is persistent and supplied by the caller.
+ * - [cached] reads the stored entry without a network call.
+ * - `forceRevalidation` sends a request `Cache-Control: no-cache`, which Ktor's cache turns into
+ *   a conditional request.
+ * - Ktor has no stale-if-error behaviour, so [get] falls back to the stored entry when retrieval
+ *   fails, unless the stored response said `no-cache` or `no-store`.
  *
- * 1. **Bytes, not String**: [RawHttpResponse.body] is a [ByteArray], so DER survives.
- * 2. **Headers exposed**: [RawHttpResponse.headers].
- * 3. **Caller-supplied, persistent cache**: [cacheStorage] is injected (for example Ktor's
- *    `FileStorage`), instead of the default in-memory cache `install(HttpCache)` gives today.
- * 4. **Offline inspection**: [cached] reads the stored entry without any network call.
- * 5. **Bounded timeouts**: [Timeouts] installs Ktor's [HttpTimeout].
- * 6. **Forced revalidation**: `forceRevalidation` sends request `Cache-Control: no-cache`, which
- *    Ktor's cache turns into a conditional request.
- * 7. **Stale-if-error**: Ktor has no such behaviour, so [get] falls back to the stored entry when
- *    retrieval fails, unless the stored response said `no-cache` or `must-revalidate`.
- *
- * Not handled: `s-maxage`, `proxy-revalidate`, `stale-if-error` directives, `Vary`, redirects.
+ * Not handled: `s-maxage`, `proxy-revalidate`, `stale-if-error` directives and `Vary`.
  */
-class CachingRawHttpClient internal constructor(
+class KtorRawHttpClient internal constructor(
     engine: HttpClientEngine,
     private val cacheStorage: CacheStorage,
     userAgent: String,
-    timeouts: Timeouts = Timeouts(),
+    timeouts: RawCacheConfig.Timeouts = RawCacheConfig.Timeouts(),
     private val logger: KtorLogger = KtorLogger.noOp,
 ) : RawHttpClient {
-    data class Timeouts(
-        val connectMillis: Long = DEFAULT_CONNECT_MILLIS,
-        val requestMillis: Long = DEFAULT_REQUEST_MILLIS,
-    )
-
     private val client =
         HttpClient(engine) {
             install(UserAgent) { agent = userAgent }
@@ -184,30 +177,29 @@ class CachingRawHttpClient internal constructor(
     companion object {
         /**
          * Production factory. Keeps Ktor out of the caller's compile classpath: uses the Android
-         * engine with TLS 1.2+ enforcement and a persistent on-disk cache in [cacheDirectory].
+         * engine with TLS 1.2+ enforcement and a persistent on-disk cache in the directory of
+         * [config].
          *
          * Create one instance per process and share it, because the directory is owned by a
          * single cache. Callers choose the directory, for example `noBackupFilesDir/crl-cache`.
          */
         fun create(
-            cacheDirectory: File,
+            config: RawCacheConfig,
             userAgent: String,
-            timeouts: Timeouts = Timeouts(),
             logger: KtorLogger = KtorLogger.noOp,
-        ): CachingRawHttpClient = create(
+        ): KtorRawHttpClient = create(
             engine = createKtorAndroidEngine(),
-            config = RawCacheConfig.Builder(cacheDirectory).apply { this.timeouts = timeouts }.build(),
+            config = config,
             userAgent = userAgent,
             logger = logger,
         )
 
-        /** Used by [uk.gov.android.network.client.KtorHttpClient] to share its engine. */
         internal fun create(
             engine: HttpClientEngine,
             config: RawCacheConfig,
             userAgent: String,
             logger: KtorLogger = KtorLogger.noOp,
-        ): CachingRawHttpClient = CachingRawHttpClient(
+        ): KtorRawHttpClient = KtorRawHttpClient(
             engine = engine,
             cacheStorage = FileStorage(Path(config.directory.path)),
             userAgent = userAgent,
@@ -215,51 +207,10 @@ class CachingRawHttpClient internal constructor(
             logger = logger,
         )
 
-        private const val DEFAULT_CONNECT_MILLIS = 10_000L
-        private const val DEFAULT_REQUEST_MILLIS = 30_000L
         private const val NO_CACHE = "no-cache"
         private const val MUST_REVALIDATE = "must-revalidate"
         private val SUCCESS_RANGE = 200..299
         private const val HTTP_NOT_MODIFIED = 304
         private val NETWORK_EXCHANGE = AttributeKey<NetworkExchange>("RawHttpNetworkExchange")
     }
-}
-
-/** Where the bytes of a [RawHttpResponse] came from. */
-enum class RawResponseSource {
-    /** Downloaded: the server sent a full response. */
-    NETWORK,
-
-    /** The server answered 304 Not Modified, so the stored bytes were reused and refreshed. */
-    REVALIDATED,
-
-    /** Served from the cache without contacting the server. */
-    CACHE,
-
-    /** Retrieval failed, so a stored entry the headers allow reusing was served instead. */
-    STALE,
-}
-
-/** A raw HTTP response: status, all headers, the unmodified body bytes and where they came from. */
-class RawHttpResponse(
-    val status: Int,
-    val headers: Map<String, List<String>>,
-    val body: ByteArray,
-    val source: RawResponseSource = RawResponseSource.NETWORK,
-) {
-    fun header(name: String): String? =
-        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.firstOrNull()
-}
-
-/** Seam for callers and tests that must not depend on Ktor types. */
-interface RawHttpClient {
-    /** @see CachingRawHttpClient.get */
-    suspend fun get(
-        url: String,
-        headers: List<Pair<String, String>> = emptyList(),
-        forceRevalidation: Boolean = false,
-    ): RawHttpResponse
-
-    /** @see CachingRawHttpClient.cached */
-    suspend fun cached(url: String): RawHttpResponse?
 }

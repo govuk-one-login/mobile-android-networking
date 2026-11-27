@@ -1,4 +1,4 @@
-package uk.gov.android.network.client.v3
+package uk.gov.android.network.client
 
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -20,8 +20,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import uk.gov.android.network.client.v2.RawCacheConfig
+import uk.gov.android.network.client.v2.RawResponseSource
 
-class CachingRawHttpClientTest {
+class KtorRawHttpClientTest {
     @TempDir
     lateinit var directory: NioPath
 
@@ -32,12 +34,12 @@ class CachingRawHttpClientTest {
 
     private fun client(
         storage: CacheStorage = storage(),
-        timeouts: CachingRawHttpClient.Timeouts = CachingRawHttpClient.Timeouts(),
+        timeouts: RawCacheConfig.Timeouts = RawCacheConfig.Timeouts(),
         handler: suspend (io.ktor.client.engine.mock.MockRequestHandleScope, io.ktor.client.request.HttpRequestData) -> io.ktor.client.request.HttpResponseData,
-    ) = CachingRawHttpClient(MockEngine { request -> handler(this, request) }, storage, "test", timeouts)
+    ) = KtorRawHttpClient(MockEngine { request -> handler(this, request) }, storage, "test", timeouts)
 
     private fun offlineClient(storage: CacheStorage = storage()) =
-        CachingRawHttpClient(MockEngine { throw IOException("offline") }, storage, "test")
+        KtorRawHttpClient(MockEngine { throw IOException("offline") }, storage, "test")
 
     @Test
     fun `returns binary body unchanged and exposes headers`() = runBlocking {
@@ -73,6 +75,27 @@ class CachingRawHttpClientTest {
 
         assertEquals(1, firstEngineCalls)
         assertArrayEquals(der, response.body)
+    }
+
+    @Test
+    fun `a client created from a config caches in the config directory across instances`() = runBlocking {
+        val config = RawCacheConfig.Builder(directory.toFile()).build()
+        KtorRawHttpClient.create(
+            engine = MockEngine {
+                respond(der, HttpStatusCode.OK, headersOf(HttpHeaders.CacheControl, "max-age=3600"))
+            },
+            config = config,
+            userAgent = "test",
+        ).get(URL)
+
+        val offline = KtorRawHttpClient.create(
+            engine = MockEngine { throw IOException("offline") },
+            config = config,
+            userAgent = "test",
+        )
+
+        assertArrayEquals(der, offline.get(URL).body)
+        assertEquals(config.directory, directory.toFile())
     }
 
     @Test
@@ -193,7 +216,7 @@ class CachingRawHttpClientTest {
     @Test
     fun `source is network, then cache while fresh, with no second request`() = runBlocking {
         val requests = mutableListOf<String?>()
-        val client = CachingRawHttpClient(etagEngine(3600, requests), storage(), "test")
+        val client = KtorRawHttpClient(etagEngine(3600, requests), storage(), "test")
 
         assertEquals(RawResponseSource.NETWORK, client.get(URL).source)
         val second = client.get(URL)
@@ -206,7 +229,7 @@ class CachingRawHttpClientTest {
     @Test
     fun `a stale entry is revalidated with a 304 and reports revalidated`() = runBlocking {
         val requests = mutableListOf<String?>()
-        val client = CachingRawHttpClient(etagEngine(0, requests), storage(), "test")
+        val client = KtorRawHttpClient(etagEngine(0, requests), storage(), "test")
 
         client.get(URL)
         val second = client.get(URL)
@@ -220,7 +243,7 @@ class CachingRawHttpClientTest {
     @Test
     fun `forced revalidation of a fresh entry reports revalidated on 304`() = runBlocking {
         val requests = mutableListOf<String?>()
-        val client = CachingRawHttpClient(etagEngine(3600, requests), storage(), "test")
+        val client = KtorRawHttpClient(etagEngine(3600, requests), storage(), "test")
 
         client.get(URL)
 
@@ -242,7 +265,7 @@ class CachingRawHttpClientTest {
     @Test
     fun `each request is logged once without the body`() = runBlocking {
         val lines = mutableListOf<String>()
-        val client = CachingRawHttpClient(
+        val client = KtorRawHttpClient(
             etagEngine(0, mutableListOf()),
             storage(),
             "test",
@@ -259,7 +282,7 @@ class CachingRawHttpClientTest {
 
     @Test
     fun `request timeout surfaces as IOException`() = runBlocking {
-        val client = client(timeouts = CachingRawHttpClient.Timeouts(requestMillis = 50)) { scope, _ ->
+        val client = client(timeouts = RawCacheConfig.Timeouts(requestMillis = 50)) { scope, _ ->
             delay(5_000)
             scope.respond(der, HttpStatusCode.OK)
         }
