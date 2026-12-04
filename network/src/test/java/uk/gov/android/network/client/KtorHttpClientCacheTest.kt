@@ -5,9 +5,12 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import uk.gov.android.network.api.ApiRequest
 import uk.gov.android.network.api.ApiResponse
 import uk.gov.android.network.log.KtorLogger
@@ -236,5 +239,43 @@ class KtorHttpClientCacheTest {
         assertEquals(ApiResponse.Success("private response"), response1)
         assertEquals(ApiResponse.Success("private response"), response2)
         assertEquals(1, requestCount, "Should cache private responses locally")
+    }
+
+    /**
+     * Tests that the cache storage can be replaced with a disk-backed one.
+     * Responses are written to the directory, and a new client using the same directory
+     * serves them from disk without making a network request.
+     */
+    @Test
+    fun `cache can be configured to store responses on disk`(@TempDir cacheDir: File) = runTest {
+        var requestCount = 0
+        val engine =
+            MockEngine {
+                requestCount++
+                respond(
+                    content = "disk response",
+                    status = HttpStatusCode.OK,
+                    headers =
+                        headersOf(
+                            HttpHeaders.ContentType to listOf("application/json"),
+                            HttpHeaders.CacheControl to listOf("max-age=3600"),
+                        ),
+                )
+            }
+        fun createClient() = KtorHttpClient(
+            userAgentGenerator = userAgentGenerator,
+            logger = KtorLogger.noOp,
+            ktorClientEngine = engine,
+            configureCache = { storageDirectory = cacheDir },
+        )
+
+        val response1 = createClient().makeRequest(ApiRequest.Get("https://api.example.com/data"))
+        // A new client instance has an empty memory cache, so only the disk can serve this
+        val response2 = createClient().makeRequest(ApiRequest.Get("https://api.example.com/data"))
+
+        assertEquals(ApiResponse.Success("disk response"), response1)
+        assertEquals(ApiResponse.Success("disk response"), response2)
+        assertEquals(1, requestCount, "Second client should be served from the disk cache")
+        assertTrue(cacheDir.walkTopDown().any { it.isFile }, "Cache files should be on disk")
     }
 }
